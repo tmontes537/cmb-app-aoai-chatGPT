@@ -1,4 +1,47 @@
-# Data Preparation
+# Search index maintenance (City Clerk bot)
+
+The City Clerk index (`cityclerkindexmultimodalrag`) is populated by an **Azure AI Search indexer**
+(`cityclerkindexmultimodalrag-indexer`), not by the scripts in this folder.
+
+## Refresh routine: backfill `meeting_date` after each indexer run
+
+The index has a `meeting_date` field (`Edm.DateTimeOffset`, filterable, sortable, facetable, not
+searchable). The bot uses it to answer "latest / oldest meeting" and "in July 2023" questions exactly
+(see `backend/retrieval.py`). The indexer does not fill this field, so documents it adds have an empty
+`meeting_date` until this script derives it from the date at the start of the document title
+(e.g. `2025-12-17_mbc-spc_minutes_part_new_002.pdf` becomes `2025-12-17T00:00:00Z`).
+
+**After each indexer run, run:**
+
+```
+python scripts/backfill_meeting_date.py --only-missing
+```
+
+- Needs `AZURE_SEARCH_SERVICE`, `AZURE_SEARCH_INDEX` and an **admin** key in `AZURE_SEARCH_ADMIN_KEY`
+  (or `AZURE_SEARCH_KEY`), in `.env` or the environment. A query key cannot write.
+- `--only-missing` processes only documents whose `meeting_date` is empty, so it is quick after a
+  refresh. Without it the script also rechecks every document that already has a date against its
+  title (a full pass; about 20 minutes for ~480,000 documents).
+- `--dry-run` reports what would change without writing.
+- Safe to interrupt and re-run: it only merges `{content_id, meeting_date}` into existing documents and
+  never touches other fields. Documents whose title has no date are skipped and counted.
+- Until the script has run, the bot still finds new documents through their title date, but only
+  approximately; run it to make recency answers exact again.
+- The date parsing is shared with the app (`backend/meeting_dates.py`), so the two cannot drift.
+
+Other bots: add the same `meeting_date` field to their index, then run the script with `--index`,
+`--key-field` and `--title-field` set for that index. The app detects the field automatically.
+
+## The remaining scripts in this folder are not the ingestion path
+
+`prepdocs.py`, `data_preparation.py` and the other data-preparation scripts and pipeline files
+documented below come from the original Microsoft sample. They are **not used** to build or refresh
+this bot's index, and `prepdocs.py` no longer imports cleanly with the `azure-search-documents`
+version pinned in `requirements.txt`. They are candidates for deletion.
+
+---
+
+# Data Preparation (unused sample scripts)
 
 # Prepare Data Locally
 Follow the instructions in this section to prepare your data locally. This is easiest for small data sets. For much larger sets, see the [instructions to use AML below](#use-aml-to-prepare-data).

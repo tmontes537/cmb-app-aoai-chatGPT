@@ -30,7 +30,15 @@ DOTENV_PATH = os.environ.get(
         ".env"
     )
 )
-MINIMUM_SUPPORTED_AZURE_OPENAI_PREVIEW_API_VERSION = "2024-05-01-preview"
+# Azure OpenAI On Your Data was retired on 2026-10-14, so preview API versions
+# are no longer required: the default is a GA api-version. It can still be
+# overridden with AZURE_OPENAI_PREVIEW_API_VERSION.
+MINIMUM_SUPPORTED_AZURE_OPENAI_PREVIEW_API_VERSION = "2024-10-21"
+
+# Oldest api-version accepted when AZURE_OPENAI_PREVIEW_API_VERSION is set
+# explicitly. Kept at the previous minimum so that apps which already pin an
+# older version keep starting without a configuration change.
+OLDEST_ACCEPTED_AZURE_OPENAI_API_VERSION = "2024-05-01-preview"
 
 
 class _UiSettings(BaseSettings):
@@ -334,12 +342,36 @@ class _AzureSearchSettings(BaseSettings, DatasourcePayloadConstructor):
             return filter_string
         
         return None
-            
+
+    def retrieval_config(self) -> dict:
+        """Settings consumed by backend/retrieval.py (in-app RAG).
+
+        Replaces the On Your Data payload built by
+        construct_payload_configuration, which the chat path no longer sends.
+        """
+        return {
+            "endpoint": self.endpoint,
+            "index": self.index,
+            "key": self.key,
+            "query_type": to_snake(self.query_type),
+            "semantic_search_config": self.semantic_search_config,
+            "top_k": self.top_k,
+            "enable_in_domain": self.enable_in_domain,
+            "content_columns": self.content_columns,
+            "vector_columns": self.vector_columns,
+            "title_column": self.title_column,
+            "url_column": self.url_column,
+            "filename_column": self.filename_column,
+            "permitted_groups_column": self.permitted_groups_column,
+        }
+
     def construct_payload_configuration(
         self,
         *args,
         **kwargs
     ):
+        # NOTE: no longer used by the chat path (On Your Data is retired);
+        # see retrieval_config() and backend/retrieval.py.
         request = kwargs.pop('request', None)
         if request and self.permitted_groups_column:
             self.filter = self._set_filter_string(request)

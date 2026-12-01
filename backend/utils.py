@@ -1,6 +1,8 @@
 import os
 import json
 import logging
+import time
+import uuid
 import requests
 import dataclasses
 
@@ -75,7 +77,10 @@ def generateFilterString(userToken):
     return f"{AZURE_SEARCH_PERMITTED_GROUPS_COLUMN}/any(g:search.in(g, '{group_ids}'))"
 
 
-def format_non_streaming_response(chatCompletion, history_metadata, apim_request_id):
+def format_non_streaming_response(chatCompletion, history_metadata, apim_request_id, context=None):
+    """`context` is the `{"citations": [...], "intent": "..."}` dict built by
+    the in-app retrieval; when provided it is emitted as the `tool` message
+    ahead of the assistant message."""
     response_obj = {
         "id": chatCompletion.id,
         "model": chatCompletion.model,
@@ -89,7 +94,14 @@ def format_non_streaming_response(chatCompletion, history_metadata, apim_request
     if len(chatCompletion.choices) > 0:
         message = chatCompletion.choices[0].message
         if message:
-            if hasattr(message, "context"):
+            if context:
+                response_obj["choices"][0]["messages"].append(
+                    {
+                        "role": "tool",
+                        "content": json.dumps(context),
+                    }
+                )
+            elif hasattr(message, "context"):
                 response_obj["choices"][0]["messages"].append(
                     {
                         "role": "tool",
@@ -105,6 +117,22 @@ def format_non_streaming_response(chatCompletion, history_metadata, apim_request
             return response_obj
 
     return {}
+
+def format_stream_context_response(context, model, history_metadata, apim_request_id):
+    """Synthetic first stream chunk carrying the citations/intent `tool`
+    message, shaped like format_stream_response output."""
+    return {
+        "id": str(uuid.uuid4()),
+        "model": model,
+        "created": int(time.time()),
+        "object": "extensions.chat.completion.chunk",
+        "choices": [
+            {"messages": [{"role": "tool", "content": json.dumps(context)}]}
+        ],
+        "history_metadata": history_metadata,
+        "apim-request-id": apim_request_id,
+    }
+
 
 def format_stream_response(chatCompletionChunk, history_metadata, apim_request_id):
     response_obj = {

@@ -149,6 +149,13 @@ async def test_dotenv(test_app: Quart, dotenv_template_params: dict[str, str]):
     
     test_client = test_app.test_client()
     response = await test_client.post(request_path, json=request_data)
-    assert response.status_code == 200
     response_content = await response.get_data()
     print(response_content)
+
+    if dotenv_template_params["DATASOURCE_TYPE"] == "Elasticsearch":
+        # Azure OpenAI On Your Data is retired and only Azure AI Search has
+        # been migrated to in-app retrieval: other datasources fail fast.
+        assert response.status_code == 500
+        assert b"requires migration off Azure OpenAI On Your Data" in response_content
+    else:
+        assert response.status_code == 200

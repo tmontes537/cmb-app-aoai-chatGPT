@@ -26,15 +26,17 @@ from backend.security.ms_defender_utils import get_msdefender_user_json
 from backend.history.cosmosdbservice import CosmosConversationClient
 from backend.settings import (
     app_settings,
-    MINIMUM_SUPPORTED_AZURE_OPENAI_PREVIEW_API_VERSION
+    OLDEST_ACCEPTED_AZURE_OPENAI_API_VERSION
 )
 from backend.utils import (
     format_as_ndjson,
     format_stream_response,
+    format_stream_context_response,
     format_non_streaming_response,
     convert_to_pf_format,
     format_pf_non_streaming_response,
 )
+from backend.retrieval import retrieve, build_grounded_system_message
 
 bp = Blueprint("routes", __name__, static_folder="static", template_folder="static")
 
@@ -122,10 +124,10 @@ async def init_openai_client():
         # API version check
         if (
             app_settings.azure_openai.preview_api_version
-            < MINIMUM_SUPPORTED_AZURE_OPENAI_PREVIEW_API_VERSION
+            < OLDEST_ACCEPTED_AZURE_OPENAI_API_VERSION
         ):
             raise ValueError(
-                f"The minimum supported Azure OpenAI preview API version is '{MINIMUM_SUPPORTED_AZURE_OPENAI_PREVIEW_API_VERSION}'"
+                f"The minimum supported Azure OpenAI preview API version is '{OLDEST_ACCEPTED_AZURE_OPENAI_API_VERSION}'"
             )
 
         # Endpoint
@@ -238,16 +240,32 @@ async def init_cosmosdb_client():
     return cosmos_conversation_client
 
 
-def prepare_model_args(request_body, request_headers):
+async def prepare_model_args(request_body, request_headers):
+    """Build the chat completions arguments.
+
+    Returns `(model_args, context)`. `context` is `{"citations": [...],
+    "intent": "..."}` when the request was grounded on the search index (the
+    response formatters emit it as the `tool` message), otherwise None.
+    """
     request_messages = request_body.get("messages", [])
-    messages = []
-    if not app_settings.datasource:
-        messages = [
-            {
-                "role": "system",
-                "content": app_settings.azure_openai.system_message
-            }
-        ]
+
+    if (
+        app_settings.datasource
+        and getattr(app_settings.datasource, "_type", None) != "azure_search"
+    ):
+        raise NotImplementedError(
+            "This datasource requires migration off Azure OpenAI On Your Data"
+        )
+
+    # Azure OpenAI On Your Data is retired: the system message it used to
+    # inject is always added here. On the grounded path it is replaced below
+    # with one that also carries the retrieved sources.
+    messages = [
+        {
+            "role": "system",
+            "content": app_settings.azure_openai.system_message
+        }
+    ]
 
     for message in request_messages:
         if message:
@@ -267,10 +285,9 @@ def prepare_model_args(request_body, request_headers):
                     if "function_call" in message:
                         messages_helper["function_call"] = message["function_call"]
                     messages_helper["content"] = message["content"]
-                    if "context" in message:
-                        context_obj = json.loads(message["context"])
-                        messages_helper["context"] = context_obj
-                    
+                    # A replayed message's "context" was an On Your Data
+                    # extension; plain chat completions does not accept it.
+
                     messages.append(messages_helper)
 
 
@@ -291,53 +308,25 @@ def prepare_model_args(request_body, request_headers):
         "model": app_settings.azure_openai.model
     }
 
-    if len(messages) > 0:
-        if messages[-1]["role"] == "user":
-            if app_settings.azure_openai.function_call_azure_functions_enabled and len(azure_openai_tools) > 0:
-                model_args["tools"] = azure_openai_tools
+    context = None
+    if messages[-1]["role"] == "user":
+        if app_settings.azure_openai.function_call_azure_functions_enabled and len(azure_openai_tools) > 0:
+            model_args["tools"] = azure_openai_tools
 
-            if app_settings.datasource:
-                model_args["extra_body"] = {
-                    "data_sources": [
-                        app_settings.datasource.construct_payload_configuration(
-                            request=request
-                        )
-                    ]
-                }
+        if app_settings.datasource:
+            # In-app RAG: query Azure AI Search ourselves, then ground the
+            # model through the system message.
+            azure_openai_client = await init_openai_client()
+            citations, intent = await retrieve(
+                messages[-1]["content"],
+                request,
+                messages=messages[1:],
+                openai_client=azure_openai_client,
+            )
+            messages[0]["content"] = build_grounded_system_message(citations)
+            context = {"citations": citations, "intent": intent}
 
     model_args_clean = copy.deepcopy(model_args)
-    if model_args_clean.get("extra_body"):
-        secret_params = [
-            "key",
-            "connection_string",
-            "embedding_key",
-            "encoded_api_key",
-            "api_key",
-        ]
-        for secret_param in secret_params:
-            if model_args_clean["extra_body"]["data_sources"][0]["parameters"].get(
-                secret_param
-            ):
-                model_args_clean["extra_body"]["data_sources"][0]["parameters"][
-                    secret_param
-                ] = "*****"
-        authentication = model_args_clean["extra_body"]["data_sources"][0][
-            "parameters"
-        ].get("authentication", {})
-        for field in authentication:
-            if field in secret_params:
-                model_args_clean["extra_body"]["data_sources"][0]["parameters"][
-                    "authentication"
-                ][field] = "*****"
-        embeddingDependency = model_args_clean["extra_body"]["data_sources"][0][
-            "parameters"
-        ].get("embedding_dependency", {})
-        if "authentication" in embeddingDependency:
-            for field in embeddingDependency["authentication"]:
-                if field in secret_params:
-                    model_args_clean["extra_body"]["data_sources"][0]["parameters"][
-                        "embedding_dependency"
-                    ]["authentication"][field] = "*****"
 
     if model_args.get("extra_body") is None:
         model_args["extra_body"] = {}
@@ -345,7 +334,7 @@ def prepare_model_args(request_body, request_headers):
                 model_args["extra_body"]["user_security_context"]= user_security_context.to_dict()
     logging.debug(f"REQUEST BODY: {json.dumps(model_args_clean, indent=4)}")
 
-    return model_args
+    return model_args, context
 
 
 async def promptflow_request(request):
@@ -426,18 +415,18 @@ async def send_chat_request(request_body, request_headers):
             filtered_messages.append(message)
             
     request_body['messages'] = filtered_messages
-    model_args = prepare_model_args(request_body, request_headers)
+    model_args, context = await prepare_model_args(request_body, request_headers)
 
     try:
         azure_openai_client = await init_openai_client()
         raw_response = await azure_openai_client.chat.completions.with_raw_response.create(**model_args)
         response = raw_response.parse()
-        apim_request_id = raw_response.headers.get("apim-request-id") 
+        apim_request_id = raw_response.headers.get("apim-request-id")
     except Exception as e:
         logging.exception("Exception in send_chat_request")
         raise e
 
-    return response, apim_request_id
+    return response, apim_request_id, context
 
 
 async def complete_chat_request(request_body, request_headers):
@@ -451,9 +440,9 @@ async def complete_chat_request(request_body, request_headers):
             app_settings.promptflow.citations_field_name
         )
     else:
-        response, apim_request_id = await send_chat_request(request_body, request_headers)
+        response, apim_request_id, context = await send_chat_request(request_body, request_headers)
         history_metadata = request_body.get("history_metadata", {})
-        non_streaming_response = format_non_streaming_response(response, history_metadata, apim_request_id)
+        non_streaming_response = format_non_streaming_response(response, history_metadata, apim_request_id, context)
 
         if app_settings.azure_openai.function_call_azure_functions_enabled:
             function_response = await process_function_call(response)  # Add await here
@@ -461,9 +450,9 @@ async def complete_chat_request(request_body, request_headers):
             if function_response:
                 request_body["messages"].extend(function_response)
 
-                response, apim_request_id = await send_chat_request(request_body, request_headers)
+                response, apim_request_id, context = await send_chat_request(request_body, request_headers)
                 history_metadata = request_body.get("history_metadata", {})
-                non_streaming_response = format_non_streaming_response(response, history_metadata, apim_request_id)
+                non_streaming_response = format_non_streaming_response(response, history_metadata, apim_request_id, context)
 
     return non_streaming_response
 
@@ -532,10 +521,20 @@ async def process_function_call_stream(completionChunk, function_call_stream_sta
 
 
 async def stream_chat_request(request_body, request_headers):
-    response, apim_request_id = await send_chat_request(request_body, request_headers)
+    response, apim_request_id, context = await send_chat_request(request_body, request_headers)
     history_metadata = request_body.get("history_metadata", {})
-    
+
     async def generate(apim_request_id, history_metadata):
+        if context:
+            # The frontend expects the citations (tool message) before the
+            # assistant text. On Your Data used to stream this chunk itself.
+            yield format_stream_context_response(
+                context,
+                app_settings.azure_openai.model,
+                history_metadata,
+                apim_request_id
+            )
+
         if app_settings.azure_openai.function_call_azure_functions_enabled:
             # Maintain state during function call streaming
             function_call_stream_state = AzureOpenaiFunctionCallStreamState()
@@ -551,7 +550,7 @@ async def stream_chat_request(request_body, request_headers):
                 # Append function calls and results to history and send to OpenAI, to stream the final answer.
                 if stream_state == "COMPLETED":
                     request_body["messages"].extend(function_call_stream_state.function_messages)
-                    function_response, apim_request_id = await send_chat_request(request_body, request_headers)
+                    function_response, apim_request_id, _ = await send_chat_request(request_body, request_headers)
                     async for functionCompletionChunk in function_response:
                         yield format_stream_response(functionCompletionChunk, history_metadata, apim_request_id)
                 
